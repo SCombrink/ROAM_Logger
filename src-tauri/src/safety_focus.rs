@@ -10,9 +10,9 @@
 
 use tauri::Manager;
 
-use crate::crews::link_setting;
-use crate::powerbi::edge_exe;
-use crate::{browser_download, edge_profile_lock};
+use serde_json::json;
+
+use crate::crews::{link_setting, with_page, Ready};
 
 const CACHE: &str = "safety-focus.html";
 /// Larger than any sensible page; stops a wrong link filling the screen.
@@ -32,18 +32,42 @@ fn note(dir: &std::path::Path, msg: &str) {
     }
 }
 
-/// The sharing link with download=1, so opening it downloads the file.
-fn download_link(link: &str) -> String {
-    if link.contains("download=1") {
-        link.to_string()
-    } else {
-        format!("{}{}download=1", link, if link.contains('?') { '&' } else { '?' })
-    }
+/// Reads the file's content inside the user's signed-in SharePoint page, so
+/// it works however SharePoint would show the file (it previews .html and
+/// .json files rather than downloading them):
+/// 1. SharePoint's sharing-link API (/_api/v2.0/shares/u!<link>) gives the
+///    file's own download address, and the content is read from there;
+/// 2. otherwise the link itself is fetched with download=1.
+const READ_JS: &str = r#"
+const b64 = btoa(unescape(encodeURIComponent(A.link))).replace(/=+$/, '').replace(/\//g, '_').replace(/\+/g, '-');
+const tries = [];
+const looksLikeSharePointPage = t => /_spPageContextInfo|g_fabricHost|<title>\s*Sign in/i.test(t);
+async function viaShares() {
+  const api = `${location.origin}/_api/v2.0/shares/u!${b64}/driveItem`;
+  const r = await fetch(api, { credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' } });
+  if (!r.ok) { tries.push('sharing-link API ' + r.status); return null; }
+  const item = await r.json();
+  const url = item['@content.downloadUrl'] || item['@microsoft.graph.downloadUrl'];
+  const c = url ? await fetch(url, { cache: 'no-store' }) : await fetch(api + '/content', { credentials: 'include', cache: 'no-store' });
+  if (!c.ok) { tries.push('file content ' + c.status); return null; }
+  return { name: item.name || '', via: 'sharing-link API', text: await c.text() };
 }
+async function viaLink() {
+  const u = new URL(A.link); u.searchParams.set('download', '1');
+  const r = await fetch(u.toString(), { credentials: 'include', cache: 'no-store' });
+  const t = await r.text();
+  if (!r.ok || looksLikeSharePointPage(t)) { tries.push('link ' + r.status + (r.ok ? ' (a SharePoint page, not the file)' : '')); return null; }
+  return { name: '', via: 'link', text: t };
+}
+let got = null;
+try { got = await viaShares(); } catch (e) { tries.push('sharing-link API: ' + e); }
+if (!got) { try { got = await viaLink(); } catch (e) { tries.push('link: ' + e); } }
+return JSON.stringify(got ? { ok: true, name: got.name, via: got.via, text: got.text } : { ok: false, tries: tries.join('; ') });
+"#;
 
 /// Fetches the file and returns it if it differs from the saved copy
-/// (None when unchanged, or when no link is set). Uses the same hidden-Edge
-/// download as the project list. Never opens a window. Each step goes to
+/// (None when unchanged, or when no link is set). Runs in the app's hidden
+/// Edge with the user's sign-in; never opens a window. Each step goes to
 /// safety-focus-log.txt in the app data folder.
 #[tauri::command]
 pub async fn refresh_safety_focus(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
@@ -54,28 +78,31 @@ pub async fn refresh_safety_focus(app_handle: tauri::AppHandle) -> Result<Option
         return Ok(None);
     };
     note(&dir, &format!("Fetching {}", link));
-    let (profile, downloads, url) = (dir.join("edge_profile"), dir.join("downloads-focus"), download_link(&link));
-    let result = {
-        let _profile = edge_profile_lock().lock().await;
-        tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(&downloads);
-            let path = browser_download(&edge_exe(), &profile, &downloads, &url, true, 45, None)?;
-            let bytes = std::fs::read(&path).map_err(|e| format!("Could not read the downloaded file: {}", e))?;
-            let _ = std::fs::remove_dir_all(&downloads);
-            Ok::<_, String>((path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), bytes))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    };
-    let (name, bytes) = match result {
-        Ok(v) => v,
+    let origin = link.split('/').take(3).collect::<Vec<_>>().join("/") + "/";
+    let read_link = link.clone();
+    let result = with_page(&app_handle, origin, Ready::Site, false, false, move |s| {
+        let mut r = s.run(READ_JS, json!({ "link": read_link }))?;
+        if r["ok"].as_bool() != Some(true) {
+            // The first time, opening the sharing link grants access to the file.
+            let first = r["tries"].as_str().unwrap_or_default().to_string();
+            s.visit(&read_link, 8);
+            r = s.run(READ_JS, json!({ "link": read_link }))?;
+            if r["ok"].as_bool() != Some(true) {
+                return Err(format!("SharePoint did not give the file ({}; after opening the link: {})", first, r["tries"].as_str().unwrap_or_default()));
+            }
+        }
+        Ok(r)
+    })
+    .await;
+    let r = match result {
+        Ok(r) => r,
         Err(e) => {
-            note(&dir, &format!("Failed: {} (if this says the file did not download, check the link opens the file for everyone in the company)", e));
+            note(&dir, &format!("Failed: {} (check the link is the file's sharing link, shared with people in the company)", e));
             return Err(e);
         }
     };
-    let text = String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string();
-    note(&dir, &format!("Downloaded {} ({} bytes)", name, bytes.len()));
+    let text = r["text"].as_str().unwrap_or_default().trim_start_matches('\u{FEFF}').to_string();
+    note(&dir, &format!("Read {} through the {} ({} characters)", r["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("the file"), r["via"].as_str().unwrap_or("?"), text.len()));
     if text.len() > MAX_BYTES || !text.contains('<') {
         note(&dir, "Not used: the file is not an HTML page.");
         return Err("The safety focus file is not an HTML page.".to_string());
@@ -87,16 +114,4 @@ pub async fn refresh_safety_focus(app_handle: tauri::AppHandle) -> Result<Option
     std::fs::write(dir.join(CACHE), &text).map_err(|e| e.to_string())?;
     note(&dir, "Saved: the new version shows now and on the next launches.");
     Ok(Some(text))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::download_link;
-
-    #[test]
-    fn adds_download_once() {
-        assert_eq!(download_link("https://x.sharepoint.com/:u:/g/abc?e=1"), "https://x.sharepoint.com/:u:/g/abc?e=1&download=1");
-        assert_eq!(download_link("https://x.sharepoint.com/:u:/g/abc"), "https://x.sharepoint.com/:u:/g/abc?download=1");
-        assert_eq!(download_link("https://x/abc?download=1"), "https://x/abc?download=1");
-    }
 }
