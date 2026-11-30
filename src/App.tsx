@@ -2877,6 +2877,7 @@ export default function App() {
         loading: onCrewBoard ? crewLoading : sharedEntry ? sharedLoading || crewLoading : boardLoading,
         error: onCrewBoard ? crewError : sharedEntry ? sharedError || crewError : boardError,
         updatedLabel: onAnyCrew ? (crewData ? updatedAgo(crewData.fetchedAt) : "never") : activeBoard ? updatedAgo(activeBoard.fetchedAt) : "never",
+        updatedAt: onAnyCrew ? crewData?.fetchedAt ?? null : activeBoard?.fetchedAt ?? null,
         onRefresh: () => {
           if (onCrewBoard) loadCrew(crew, true);
           else if (sharedEntry) refreshShared([sharedEntry.id], true).then(() => { if (sharedNames.length) loadCrew(sharedNames, true); });

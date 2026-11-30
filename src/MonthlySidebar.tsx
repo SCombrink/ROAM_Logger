@@ -7,6 +7,8 @@ const MONTH_FULL_NAMES = ["January", "February", "March", "April", "May", "June"
 
 // Status colours, matched to the app's existing green "Activated" button.
 const STATUS = { none: "#CF222E", partial: "#BC5A00", met: "#1A7F37" };
+/** Leaderboard data older than this is shown as out of date. */
+const STALE_HOURS = 24;
 
 // Secret easter egg: a month with CELEBRATION_THRESHOLD+ observations gets its
 // own celebration emoji and animation. Click the card for a burst.
@@ -80,6 +82,8 @@ interface MonthlySidebarProps {
     loading: boolean;
     error: string;
     updatedLabel: string;
+    /** When the shown data was fetched (ISO), or null if never */
+    updatedAt: string | null;
     onRefresh: () => void;
     /** Called when the leaderboard is opened (to load it if needed) */
     onOpen: () => void;
@@ -404,6 +408,14 @@ function LeaderboardView({ board, colors, statusColor, onPick }: {
       </div>
     );
   };
+  // Re-check the age every minute while the board is open.
+  const [, tick] = useState(0);
+  useEffect(() => { const t = window.setInterval(() => tick(n => n + 1), 60000); return () => window.clearInterval(t); }, []);
+  const ageHours = board.updatedAt ? (Date.now() - new Date(board.updatedAt).getTime()) / 3600000 : Infinity;
+  const stale = !board.loading && !board.waitingFor && ageHours > STALE_HOURS;
+  const when = board.updatedAt
+    ? new Date(board.updatedAt).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+    : "";
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
       <div style={{ padding: "6px 8px", borderBottom: `1px solid ${colors.border}`, display: "flex", flexDirection: "column", gap: "4px" }}>
@@ -422,14 +434,25 @@ function LeaderboardView({ board, colors, statusColor, onPick }: {
           <button
             onClick={board.onRefresh}
             disabled={board.loading || !!board.waitingFor}
-            title={board.loading ? "Updating..." : board.waitingFor ? `Waiting for ${board.waitingFor}` : board.error ? `Could not refresh: ${board.error}` : `Updated ${board.updatedLabel} - click to refresh`}
+            title={board.loading ? "Updating..." : board.waitingFor ? `Waiting for ${board.waitingFor}` : board.error ? `Could not refresh: ${board.error}` : stale ? `Out of date (updated ${board.updatedLabel}) - click to refresh` : `Updated ${board.updatedLabel} - click to refresh`}
             aria-label="Refresh leaderboard"
-            className="icon-btn"
-            style={{ ...iconBtn, color: board.error && !board.loading ? STATUS.none : colors.text_muted, cursor: board.loading ? "wait" : "pointer" }}
+            className={stale ? undefined : "icon-btn"}
+            style={stale
+              ? { ...iconBtn, width: "auto", padding: "0 6px", gap: "3px", border: `1px solid ${STATUS.none}`, borderRadius: "4px", backgroundColor: STATUS.none, color: "#FFFFFF", fontSize: "11px", fontWeight: "bold", cursor: "pointer" }
+              : { ...iconBtn, color: board.error && !board.loading ? STATUS.none : colors.text_muted, cursor: board.loading ? "wait" : "pointer" }}
           >
-            {board.loading ? <SpinnerIcon size={13} /> : <RefreshIcon size={13} />}
+            {board.loading ? <SpinnerIcon size={13} /> : <RefreshIcon size={13} />}{stale && !board.loading && "Refresh"}
           </button>
         </div>
+        {!board.waitingFor && (
+          <div aria-label="Leaderboard data age" role={stale ? "alert" : undefined}
+            style={{ fontSize: "10.5px", lineHeight: 1.35, color: stale ? STATUS.none : colors.text_muted, fontWeight: stale ? "bold" : "normal" }}>
+            {board.loading ? "Updating..."
+              : !board.updatedAt ? "Not loaded yet: press refresh."
+              : stale ? `Out of date: last updated ${board.updatedLabel} (${when}). Press Refresh.`
+              : `Updated ${board.updatedLabel} (${when})`}
+          </div>
+        )}
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "6px 8px", display: "flex", flexDirection: "column", gap: "3px" }}>
