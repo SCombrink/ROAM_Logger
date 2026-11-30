@@ -44,7 +44,7 @@
   },
   "productName": "ROAM Logger",
   "mainBinaryName": "ROAM Logger",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "identifier": "com.roamlogger.dev",
   "app": {
     "windows": [
