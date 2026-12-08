@@ -1410,6 +1410,9 @@ async fn submit_observation_run(
     let mut settled_off_form = 0u32;
     let mut was_signing_in = false;
     let mut redirects = 0u32;
+    // Once ROAM's view has shown, the app never changes the address again
+    // (NetForms would ask to discard the form being filled).
+    let mut reached_form_view = false;
     while waited < wait_secs {
         waited += 1;
         if state.0.load(Ordering::SeqCst) {
@@ -1453,8 +1456,7 @@ async fn submit_observation_run(
         let probe = tab
             .evaluate(
                 &format!(
-                    "JSON.stringify({{ frame: !!document.querySelector('#e360Frame'), hash: location.hash, loaded: document.readyState === 'complete', onTarget: {} === '' || location.hash.startsWith({}) }})",
-                    serde_json::to_string(&target_hash).unwrap_or_default(),
+                    "(() => {{ const n = h => {{ try {{ h = decodeURIComponent(h); }} catch (e) {{}} return h.toLowerCase().replace(/[?].*$/, '').replace(/\\/+$/, ''); }}; const t = n({}); const here = n(location.hash); const last = t.split('/').pop(); return JSON.stringify({{ frame: !!document.querySelector('#e360Frame'), hash: location.hash, loaded: document.readyState === 'complete', onTarget: t === '' || here.startsWith(t) || (last.length > 3 && here.includes(last)) }}); }})()",
                     serde_json::to_string(&target_hash).unwrap_or_default()
                 ),
                 false,
@@ -1464,6 +1466,9 @@ async fn submit_observation_run(
             .and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()))
             .unwrap_or_default();
         let on_target = probe["onTarget"].as_bool().unwrap_or(false);
+        if on_target {
+            reached_form_view = true;
+        }
         if probe["frame"].as_bool().unwrap_or(false) && on_target {
             frame_found = true;
             break;
@@ -1474,7 +1479,7 @@ async fn submit_observation_run(
         // again and land on main once more.
         settled_off_form = if probe["loaded"].as_bool().unwrap_or(false) { settled_off_form + 1 } else { 0 };
         let patience = if was_signing_in { 2 } else { 3 };
-        if !on_target && settled_off_form >= patience && redirects < 5 {
+        if !on_target && !reached_form_view && settled_off_form >= patience && redirects < 5 {
             redirects += 1;
             settled_off_form = 0;
             was_signing_in = false;
@@ -1486,7 +1491,7 @@ async fn submit_observation_run(
             ));
             let _ = app_handle.emit("submission-progress", "Phase 2/5: Signed in. Opening the ROAM form...");
             let js = format!(
-                "(() => {{ const h = {}; if (!location.hash.startsWith(h)) {{ location.hash = h; }} window.dispatchEvent(new HashChangeEvent('hashchange')); return location.hash; }})()",
+                "(() => {{ const h = {}; if (location.hash.toLowerCase() !== h.toLowerCase()) {{ location.hash = h; }} return location.hash; }})()",
                 serde_json::to_string(&target_hash).unwrap_or_default()
             );
             let _ = tab.evaluate(&js, false);
