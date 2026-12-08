@@ -1,6 +1,6 @@
 [package]
 name = "roam-logger-tauri"
-version = "0.7.8"
+version = "0.7.9"
 description = "ROAM Logger Application"
 authors = ["you"]
 edition = "2021"
