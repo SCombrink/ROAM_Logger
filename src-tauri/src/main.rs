@@ -1400,6 +1400,14 @@ async fn submit_observation_run(
     let mut wait_secs = 45;
     let mut waited = 0;
     let mut submit_watch = SignInWatch::default();
+    // After a (slow) sign-in, SAP's single sign-on often lands on the
+    // launchpad's main page instead of ROAM: the redirect drops the part of
+    // the address after '#' that opens ROAM. When the page has settled
+    // somewhere without the form, send it back to the ROAM form address.
+    let (form_url, _) = get_roam_config(&app_handle);
+    let mut settled_off_form = 0u32;
+    let mut was_signing_in = false;
+    let mut redirects = 0u32;
     while waited < wait_secs {
         waited += 1;
         if state.0.load(Ordering::SeqCst) {
@@ -1423,6 +1431,8 @@ async fn submit_observation_run(
                 }
                 sign_in_prompt(true, "ROAM", nav_pid);
             }
+            was_signing_in = true;
+            settled_off_form = 0;
             thread::sleep(Duration::from_secs(1));
             continue;
         }
@@ -1443,13 +1453,39 @@ async fn submit_observation_run(
             frame_found = true;
             break;
         }
+        // No form yet: once the page has finished loading and stayed like
+        // that (4 s right after a sign-in, 10 s otherwise), go to ROAM.
+        let loaded = tab
+            .evaluate("document.readyState === 'complete'", false)
+            .ok()
+            .and_then(|r| r.value)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        settled_off_form = if loaded { settled_off_form + 1 } else { 0 };
+        let patience = if was_signing_in { 4 } else { 10 };
+        if settled_off_form >= patience && redirects < 3 && form_url.starts_with("http") {
+            redirects += 1;
+            settled_off_form = 0;
+            was_signing_in = false;
+            let here = tab.get_url();
+            submission_log::note(&format!("No ROAM form on {} - going to the ROAM form page (try {}/3)", here, redirects));
+            let _ = app_handle.emit("submission-progress", "Phase 2/5: Signed in. Opening the ROAM form...");
+            // location.href (not CDP navigation, which can hang on managed
+            // Edge); a reload when the address is already the form's.
+            let js = format!(
+                "(() => {{ const u = {}; if (location.href === u) location.reload(); else location.href = u; return true; }})()",
+                serde_json::to_string(&form_url).unwrap_or_default()
+            );
+            let _ = tab.evaluate(&js, false);
+            wait_secs = wait_secs.max(waited + 45);
+        }
         thread::sleep(Duration::from_secs(1));
     }
 
     if !frame_found {
         let final_url = tab.get_url();
         return Err(format!(
-            "The ROAM form (#e360Frame iframe) never appeared after 45 seconds.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
+            "The ROAM form (#e360Frame iframe) never appeared, also after going to the ROAM form page again.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
             final_url
         ));
     }
