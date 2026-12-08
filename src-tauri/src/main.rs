@@ -1405,6 +1405,8 @@ async fn submit_observation_run(
     // the address after '#' that opens ROAM. When the page has settled
     // somewhere without the form, send it back to the ROAM form address.
     let (form_url, _) = get_roam_config(&app_handle);
+    // The view inside NetForms that is the ROAM form, e.g. "#/new/ROAM-Online".
+    let target_hash = form_url.find('#').map(|i| form_url[i..].to_string()).unwrap_or_default();
     let mut settled_off_form = 0u32;
     let mut was_signing_in = false;
     let mut redirects = 0u32;
@@ -1446,38 +1448,49 @@ async fn submit_observation_run(
             return Err("ROAM Server is offline. Please try again later.".to_string());
         }
 
-        let check_frame = tab
-            .evaluate("document.querySelector('#e360Frame') !== null", false)
-            .map_err(|e| e.to_string())?;
-        if check_frame.value.and_then(|v| v.as_bool()).unwrap_or(false) {
+        // The form is ready only on ROAM's own view (e.g. #/new/ROAM-Online):
+        // NetForms' main page (#/main) is the same page with the same frame.
+        let probe = tab
+            .evaluate(
+                &format!(
+                    "JSON.stringify({{ frame: !!document.querySelector('#e360Frame'), hash: location.hash, loaded: document.readyState === 'complete', onTarget: {} === '' || location.hash.startsWith({}) }})",
+                    serde_json::to_string(&target_hash).unwrap_or_default(),
+                    serde_json::to_string(&target_hash).unwrap_or_default()
+                ),
+                false,
+            )
+            .map_err(|e| e.to_string())?
+            .value
+            .and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()))
+            .unwrap_or_default();
+        let on_target = probe["onTarget"].as_bool().unwrap_or(false);
+        if probe["frame"].as_bool().unwrap_or(false) && on_target {
             frame_found = true;
             break;
         }
-        // No form yet: once the page has finished loading and stayed like
-        // that (4 s right after a sign-in, 10 s otherwise), go to ROAM.
-        let loaded = tab
-            .evaluate("document.readyState === 'complete'", false)
-            .ok()
-            .and_then(|r| r.value)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        settled_off_form = if loaded { settled_off_form + 1 } else { 0 };
-        let patience = if was_signing_in { 4 } else { 10 };
-        if settled_off_form >= patience && redirects < 3 && form_url.starts_with("http") {
+        // On another view (most often #/main after a sign-in): switch to
+        // ROAM's view by changing only the part after '#'. That keeps the
+        // page and its sign-in; loading the address again would sign in
+        // again and land on main once more.
+        settled_off_form = if probe["loaded"].as_bool().unwrap_or(false) { settled_off_form + 1 } else { 0 };
+        let patience = if was_signing_in { 2 } else { 3 };
+        if !on_target && settled_off_form >= patience && redirects < 5 {
             redirects += 1;
             settled_off_form = 0;
             was_signing_in = false;
-            let here = tab.get_url();
-            submission_log::note(&format!("No ROAM form on {} - going to the ROAM form page (try {}/3)", here, redirects));
+            submission_log::note(&format!(
+                "On {} instead of the ROAM form - switching the view to {} (try {}/5)",
+                tab.get_url(),
+                target_hash,
+                redirects
+            ));
             let _ = app_handle.emit("submission-progress", "Phase 2/5: Signed in. Opening the ROAM form...");
-            // location.href (not CDP navigation, which can hang on managed
-            // Edge); a reload when the address is already the form's.
             let js = format!(
-                "(() => {{ const u = {}; if (location.href === u) location.reload(); else location.href = u; return true; }})()",
-                serde_json::to_string(&form_url).unwrap_or_default()
+                "(() => {{ const h = {}; if (!location.hash.startsWith(h)) {{ location.hash = h; }} window.dispatchEvent(new HashChangeEvent('hashchange')); return location.hash; }})()",
+                serde_json::to_string(&target_hash).unwrap_or_default()
             );
             let _ = tab.evaluate(&js, false);
-            wait_secs = wait_secs.max(waited + 45);
+            wait_secs = wait_secs.max(waited + 30);
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -1485,7 +1498,7 @@ async fn submit_observation_run(
     if !frame_found {
         let final_url = tab.get_url();
         return Err(format!(
-            "The ROAM form (#e360Frame iframe) never appeared, also after going to the ROAM form page again.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
+            "The ROAM form (#e360Frame iframe) never appeared, also after switching to the ROAM form view.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
             final_url
         ));
     }
