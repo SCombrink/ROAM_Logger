@@ -77,90 +77,6 @@ fn kill_zombie_roam_edges() {
         .output();
 }
 
-/// Every submission starts from the same clean state: Edge must not reopen
-/// the previous run's tabs (it does after being force-closed), so the files
-/// it restores a session from are removed before each launch, and the
-/// profile is marked as having exited cleanly. Sign-in cookies stay.
-fn clear_edge_session_restore(user_data_dir: &std::path::Path) {
-    let default = user_data_dir.join("Default");
-    let _ = std::fs::remove_dir_all(default.join("Sessions"));
-    for f in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
-        let _ = std::fs::remove_file(default.join(f));
-    }
-    let prefs = default.join("Preferences");
-    if let Ok(content) = std::fs::read_to_string(&prefs) {
-        let cleaned = content
-            .replace("\"exit_type\":\"Crashed\"", "\"exit_type\":\"Normal\"")
-            .replace("\"exited_cleanly\":false", "\"exited_cleanly\":true");
-        if cleaned != content {
-            let _ = std::fs::write(&prefs, cleaned);
-        }
-    }
-}
-
-/// Ends a submission run the same way every time, so the next one starts
-/// like the first: clears what the ROAM pages stored in the browser (form
-/// state, cached app data; not the sign-in cookies), lets a confirmed save
-/// settle, closes Edge properly (so it doesn't count as a crash), and only
-/// then makes sure no Edge process is left.
-fn finish_edge_run(browser: Browser, tab: &headless_chrome::Tab, user_data_dir: &std::path::Path, settle: Duration) {
-    if !settle.is_zero() {
-        thread::sleep(settle);
-    }
-    let origins = tab
-        .evaluate(
-            r#"JSON.stringify((() => {
-                const o = new Set([location.origin]);
-                const f = document.querySelector('#e360Frame');
-                try { if (f && f.src) o.add(new URL(f.src, location.href).origin); } catch (e) {}
-                try { if (f && f.contentWindow) o.add(f.contentWindow.location.origin); } catch (e) {}
-                return [...o].filter(x => /^https?:/.test(x));
-            })())"#,
-            false,
-        )
-        .ok()
-        .and_then(|r| r.value)
-        .and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<Vec<String>>(t).ok()))
-        .unwrap_or_default();
-    for origin in &origins {
-        let _ = tab.call_method(headless_chrome::protocol::cdp::Storage::ClearDataForOrigin {
-            origin: origin.clone(),
-            storage_Types: "local_storage,session_storage,indexeddb,cache_storage,service_workers,websql,file_systems".to_string(),
-        });
-    }
-    // SAP's server session cookie (SAP_SESSIONID_*): a force-closed run can
-    // leave that session half open on the server, and the next run would
-    // reuse it. Without it ROAM starts a new session through the normal
-    // single sign-on; the sign-in cookies themselves stay.
-    let stale: Vec<headless_chrome::protocol::cdp::Network::DeleteCookies> = tab
-        .get_cookies()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.name.starts_with("SAP_SESSIONID") || c.name == "sap-contextid")
-        .map(|c| headless_chrome::protocol::cdp::Network::DeleteCookies {
-            name: c.name,
-            url: None,
-            domain: Some(c.domain),
-            path: Some(c.path),
-            partition_key: None,
-        })
-        .collect();
-    let session_cookies = stale.len();
-    if !stale.is_empty() {
-        let _ = tab.delete_cookies(stale);
-    }
-    submission_log::note(&format!(
-        "Cleaned up for the next submission (site data cleared for {} origin(s), {} SAP session cookie(s) removed)",
-        origins.len(),
-        session_cookies
-    ));
-    let _ = tab.call_method(headless_chrome::protocol::cdp::Browser::Close(None));
-    thread::sleep(Duration::from_millis(1500));
-    drop(browser);
-    kill_edge_by_profile(user_data_dir);
-    clear_edge_session_restore(user_data_dir);
-}
-
 /// Kill a specific process and its entire child tree by PID.
 fn kill_process_tree(pid: u32) {
     let _ = std::process::Command::new("taskkill")
@@ -1138,8 +1054,17 @@ async fn submit_observation_run(
         let _ = std::fs::remove_file(user_data_dir.join("SingletonCookie"));
         let _ = std::fs::remove_file(user_data_dir.join("SingletonSocket"));
 
-        // Start clean: no restored tabs from the previous run, no restore prompt.
-        clear_edge_session_restore(&user_data_dir);
+        // Clean up session state to prevent restore prompts
+        let session_file = user_data_dir.join("Default").join("Preferences");
+        if session_file.exists() {
+            if let Ok(content) = std::fs::read_to_string(&session_file) {
+                let cleaned = content.replace(
+                    "\"exit_type\":\"Crashed\"",
+                    "\"exit_type\":\"Normal\"",
+                );
+                let _ = std::fs::write(&session_file, cleaned);
+            }
+        }
 
         // Delete old DevToolsActivePort so we detect the fresh one
         let devtools_file = user_data_dir.join("DevToolsActivePort");
@@ -1356,21 +1281,6 @@ async fn submit_observation_run(
             "submission-progress",
             format!("Phase 1/5: Tab acquired ({}). Continuing...", tab.get_url()),
         );
-        // Only the one ROAM tab: close anything else Edge opened (for
-        // example a tab restored from the previous run).
-        {
-            let others: Vec<_> = {
-                let tabs_arc = browser.get_tabs();
-                let guard = tabs_arc.lock().unwrap();
-                guard.iter().filter(|t| t.get_target_id() != tab.get_target_id()).cloned().collect()
-            };
-            if !others.is_empty() {
-                submission_log::note(&format!("Closed {} extra tab(s) Edge had opened", others.len()));
-            }
-            for t in others {
-                let _ = t.close(false);
-            }
-        }
         nav_browser = Some(browser);
         nav_tab = Some(tab);
         nav_hidden = use_headless;
@@ -1400,19 +1310,6 @@ async fn submit_observation_run(
     let mut wait_secs = 45;
     let mut waited = 0;
     let mut submit_watch = SignInWatch::default();
-    // After a (slow) sign-in, SAP's single sign-on often lands on the
-    // launchpad's main page instead of ROAM: the redirect drops the part of
-    // the address after '#' that opens ROAM. When the page has settled
-    // somewhere without the form, send it back to the ROAM form address.
-    let (form_url, _) = get_roam_config(&app_handle);
-    // The view inside NetForms that is the ROAM form, e.g. "#/new/ROAM-Online".
-    let target_hash = form_url.find('#').map(|i| form_url[i..].to_string()).unwrap_or_default();
-    let mut settled_off_form = 0u32;
-    let mut was_signing_in = false;
-    let mut redirects = 0u32;
-    // Once ROAM's view has shown, the app never changes the address again
-    // (NetForms would ask to discard the form being filled).
-    let mut reached_form_view = false;
     while waited < wait_secs {
         waited += 1;
         if state.0.load(Ordering::SeqCst) {
@@ -1436,8 +1333,6 @@ async fn submit_observation_run(
                 }
                 sign_in_prompt(true, "ROAM", nav_pid);
             }
-            was_signing_in = true;
-            settled_off_form = 0;
             thread::sleep(Duration::from_secs(1));
             continue;
         }
@@ -1451,51 +1346,12 @@ async fn submit_observation_run(
             return Err("ROAM Server is offline. Please try again later.".to_string());
         }
 
-        // The form is ready only on ROAM's own view (e.g. #/new/ROAM-Online):
-        // NetForms' main page (#/main) is the same page with the same frame.
-        let probe = tab
-            .evaluate(
-                &format!(
-                    "(() => {{ const n = h => {{ try {{ h = decodeURIComponent(h); }} catch (e) {{}} return h.toLowerCase().replace(/[?].*$/, '').replace(/\\/+$/, ''); }}; const t = n({}); const here = n(location.hash); const last = t.split('/').pop(); return JSON.stringify({{ frame: !!document.querySelector('#e360Frame'), hash: location.hash, loaded: document.readyState === 'complete', onTarget: t === '' || here.startsWith(t) || (last.length > 3 && here.includes(last)) }}); }})()",
-                    serde_json::to_string(&target_hash).unwrap_or_default()
-                ),
-                false,
-            )
-            .map_err(|e| e.to_string())?
-            .value
-            .and_then(|v| v.as_str().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok()))
-            .unwrap_or_default();
-        let on_target = probe["onTarget"].as_bool().unwrap_or(false);
-        if on_target {
-            reached_form_view = true;
-        }
-        if probe["frame"].as_bool().unwrap_or(false) && on_target {
+        let check_frame = tab
+            .evaluate("document.querySelector('#e360Frame') !== null", false)
+            .map_err(|e| e.to_string())?;
+        if check_frame.value.and_then(|v| v.as_bool()).unwrap_or(false) {
             frame_found = true;
             break;
-        }
-        // On another view (most often #/main after a sign-in): switch to
-        // ROAM's view by changing only the part after '#'. That keeps the
-        // page and its sign-in; loading the address again would sign in
-        // again and land on main once more.
-        settled_off_form = if probe["loaded"].as_bool().unwrap_or(false) { settled_off_form + 1 } else { 0 };
-        let patience = if was_signing_in { 2 } else { 3 };
-        if !on_target && !reached_form_view && settled_off_form >= patience && redirects < 5 {
-            redirects += 1;
-            settled_off_form = 0;
-            was_signing_in = false;
-            submission_log::note(&format!(
-                "On {} instead of the ROAM form - switching the view to {} (try {}/5)",
-                tab.get_url(),
-                target_hash,
-                redirects
-            ));
-            let _ = app_handle.emit("submission-progress", "Phase 2/5: Signed in. Opening the ROAM form...");
-            let js = format!(
-                "(() => {{ const h = {}; if (location.hash.toLowerCase() !== h.toLowerCase()) {{ location.hash = h; }} return location.hash; }})()",
-                serde_json::to_string(&target_hash).unwrap_or_default()
-            );
-            let _ = tab.evaluate(&js, false);
-            wait_secs = wait_secs.max(waited + 30);
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -1503,7 +1359,7 @@ async fn submit_observation_run(
     if !frame_found {
         let final_url = tab.get_url();
         return Err(format!(
-            "The ROAM form (#e360Frame iframe) never appeared, also after switching to the ROAM form view.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
+            "The ROAM form (#e360Frame iframe) never appeared after 45 seconds.\n\nThe browser ended up on: {}\n\nMost likely causes:\n  1) Your auth was rejected - click 'Connect' to re-authenticate.\n  2) Edge got stuck on an SSO/ADFS prompt that needed manual input - try submitting in visible mode (toggle the debug menu with Ctrl+Shift+Alt+D).\n  3) The ROAM backend is slow or partially down.",
             final_url
         ));
     }
@@ -1760,7 +1616,8 @@ async fn submit_observation_run(
 
     // Nothing was submitted: safe for the app to try again.
     if !clicked {
-        finish_edge_run(browser, &tab, &user_data_dir, Duration::ZERO);
+        drop(browser);
+        kill_edge_by_profile(&user_data_dir);
         let reason = match (fill.is_null(), fill["error"].as_str()) {
             (true, _) => "filling the form did not finish within 150 seconds".to_string(),
             (false, Some(e)) => format!("the form script stopped with an error ({})", e),
@@ -1811,17 +1668,15 @@ async fn submit_observation_run(
     // where they explicitly want to inspect the browser. In that case we
     // still drop the headless_chrome handle so it stops sending CDP commands,
     // but leave the OS process alive.
-    // A confirmed save gets a few seconds to finish its follow-up requests
-    // before the browser closes.
-    let url_at_end = tab.get_url();
-    finish_edge_run(browser, &tab, &user_data_dir, if submission_confirmed { Duration::from_secs(3) } else { Duration::from_secs(1) });
+    drop(browser);
+    kill_edge_by_profile(&user_data_dir);
 
     if submission_confirmed {
         Ok("Record was saved successfully on the ROAM website.".to_string())
     } else {
         Err(format!(
             "The ROAM form was filled and the Submit button was clicked, but the server never returned a 'Record was saved successfully' toast within 30 seconds.\n\nThis can mean:\n  1) The submission actually succeeded but the success toast was missed - please verify on the ROAM website before re-submitting (to avoid a duplicate).\n  2) The submit button click did not land on the right element (form structure may have changed).\n  3) The ROAM server is processing slowly.\n\nCurrent URL: {}",
-            url_at_end
+            tab.get_url()
         ))
     }
 }
