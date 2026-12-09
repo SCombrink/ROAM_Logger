@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cdp_net;
+mod diagnostics;
 mod copilot;
 mod crew_export;
 mod crew_model;
@@ -1406,6 +1407,13 @@ async fn submit_observation_run(
         "Phase 4/5: Filling form fields...",
     );
 
+    // Diagnostic builds only: record the page around the Submit step.
+    let mut diag = diagnostics::Diag::start(&app_handle);
+    if let Some(d) = diag.as_mut() {
+        let _ = tab.evaluate(diagnostics::HOOKS_JS, false);
+        d.snapshot(&tab, "0-form-ready");
+    }
+
     // Inject a MutationObserver into the ROAM iframe BEFORE submitting.
     // This watches for the success toast and sets a persistent flag.
     // Even if the toast appears for only a fraction of a second, the observer catches it.
@@ -1549,6 +1557,11 @@ async fn submit_observation_run(
             await sleep(500);
 
             const buttons = Array.from(frame.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"]'));
+            if (window.__roamDiagMode) {{
+                // Diagnostic build: wait while the app records the page.
+                window.__roamDiagReady = true;
+                for (let w = 0; w < 80 && !window.__roamDiagGo; w++) await sleep(250);
+            }}
             if (buttons[2]) {{
                 log("Clicking Submit button");
                 window.__roamClicked = true;
@@ -1581,9 +1594,19 @@ async fn submit_observation_run(
     // form was still being filled, so saved records could be reported as
     // unconfirmed.
     let mut fill = serde_json::Value::Null;
+    let mut diag_before_done = false;
     for _ in 0..300 {
         if state.0.load(Ordering::SeqCst) {
             return Err("Submission cancelled".to_string());
+        }
+        if let Some(d) = diag.as_mut() {
+            if !diag_before_done
+                && tab.evaluate("window.__roamDiagReady === true", false).ok().and_then(|r| r.value).and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                diag_before_done = true;
+                d.snapshot(&tab, "1-before-submit");
+                let _ = tab.evaluate("window.__roamDiagGo = true", false);
+            }
         }
         if let Some(v) = tab
             .evaluate("JSON.stringify(window.__roamFill || null)", false)
@@ -1612,10 +1635,24 @@ async fn submit_observation_run(
         submission_log::note(&format!("Form script error: {}", e));
     }
     submission_log::note(&format!("Submit clicked: {} | Page: {}", if clicked { "yes" } else { "no" }, tab.get_url()));
+    if let Some(d) = diag.as_mut() {
+        d.line("");
+        d.line("Fill log:");
+        for line in &fill_logs {
+            d.line(&format!("  {}", line));
+        }
+        if let Some(e) = fill["error"].as_str() {
+            d.line(&format!("  Form script error: {}", e));
+        }
+        d.snapshot(&tab, if clicked { "2-just-after-submit" } else { "2-nothing-clicked" });
+    }
 
 
     // Nothing was submitted: safe for the app to try again.
     if !clicked {
+        if let Some(d) = diag.as_mut() {
+            d.finish("Nothing was submitted (Submit was not clicked)");
+        }
         drop(browser);
         kill_edge_by_profile(&user_data_dir);
         let reason = match (fill.is_null(), fill["error"].as_str()) {
@@ -1636,7 +1673,12 @@ async fn submit_observation_run(
     // frame.__roamSubmitSuccess = true the instant the toast appears,
     // even if it vanishes immediately.
     let mut submission_confirmed = false;
-    for _ in 0..60 {
+    for tick in 0..60 {
+        if tick == 10 {
+            if let Some(d) = diag.as_mut() {
+                d.snapshot(&tab, "3-five-seconds-after");
+            }
+        }
         if state.0.load(Ordering::SeqCst) {
             return Err("Submission cancelled".to_string());
         }
@@ -1657,6 +1699,11 @@ async fn submit_observation_run(
             }
         }
         thread::sleep(Duration::from_millis(500));
+    }
+
+    if let Some(d) = diag.as_mut() {
+        d.snapshot(&tab, "4-end");
+        d.finish(if submission_confirmed { "ROAM showed 'saved successfully'" } else { "No 'saved successfully' within 30 seconds" });
     }
 
     // Always close the Edge browser after submission, regardless of whether
@@ -3303,6 +3350,8 @@ fn main() {
             crews::create_shared_crew,
             crews::change_shared_crew,
             powerbi::inspect_powerbi_report,
+            diagnostics::open_diagnostics_folder,
+            diagnostics::diagnostics_enabled,
             copilot::roam_ai_status,
             copilot::roam_ai_prepare,
             copilot::roam_ai_sign_in_start,
