@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "roam-logger-tauri"
-version = "0.7.11"
+version = "0.7.13"
 dependencies = [
  "base64 0.22.1",
  "chrono",
