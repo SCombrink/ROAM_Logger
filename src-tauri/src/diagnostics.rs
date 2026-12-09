@@ -58,8 +58,8 @@ const SNAPSHOT_JS: &str = r#"JSON.stringify((() => {
   if (doc) {
     out.frameUrl = doc.location ? doc.location.href : '';
     out.buttons = Array.from(doc.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"]')).map(describe);
-    out.clickedIndex = 2;
-    out.clicked = out.buttons[2] || null;
+    out.clickedIndex = typeof window.__roamDiagChosen === 'number' ? window.__roamDiagChosen : null;
+    out.clicked = out.clickedIndex != null && out.clickedIndex >= 0 ? out.buttons[out.clickedIndex] || null : null;
     out.messages = Array.from(doc.querySelectorAll('[role="alert"], [role="status"], .toast, [class*="toast"], [class*="Toast"], [class*="message"], [class*="Message"], [class*="error"], [class*="Error"], .modal, [role="dialog"]'))
       .filter(vis).map(e => (e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 300)).filter(Boolean).slice(0, 40);
     out.invalidFields = Array.from(doc.querySelectorAll(':invalid, [aria-invalid="true"], .is-invalid, .ng-invalid'))
@@ -136,12 +136,17 @@ impl Diag {
         self.line(&format!("Page: {}", data["pageUrl"].as_str().unwrap_or("?")));
         self.line(&format!("Form frame: {} {}", if data["frameFound"].as_bool() == Some(true) { "found" } else { "NOT found" }, data["frameUrl"].as_str().unwrap_or("")));
         if let Some(buttons) = data["buttons"].as_array() {
-            self.line(&format!("Buttons on the form ({}); the app clicks number 2 (the third):", buttons.len()));
+            let chosen = data["clickedIndex"].as_i64();
+            self.line(&format!(
+                "Buttons on the form ({}); the app clicks: {}",
+                buttons.len(),
+                match chosen { Some(i) if i >= 0 => format!("number {}", i), Some(_) => "none (no Submit button found)".into(), None => "not chosen yet".into() }
+            ));
             for b in buttons {
                 self.line(&format!(
                     "  [{}]{} {} \"{}\" id={} aria=\"{}\" title=\"{}\" {}{} at {}",
                     b["i"],
-                    if b["i"].as_u64() == Some(2) { " <== CLICKED" } else { "" },
+                    if chosen.is_some() && b["i"].as_i64() == chosen { " <== CLICKED" } else { "" },
                     b["tag"].as_str().unwrap_or(""),
                     b["text"].as_str().unwrap_or(""),
                     b["id"].as_str().unwrap_or(""),

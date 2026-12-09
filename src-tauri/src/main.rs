@@ -1557,22 +1557,37 @@ async fn submit_observation_run(
             await sleep(500);
 
             const buttons = Array.from(frame.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"]'));
+            // Pick ROAM's Submit button by what it says, not by position
+            // (the new ROAM page has its buttons in a different order, and
+            // the third one is not always Submit). Never a button that
+            // cancels, closes or leaves the form.
+            const label = b => [b.innerText, b.value, b.getAttribute('aria-label'), b.title].filter(Boolean).join(' ').trim().replace(/\s+/g, ' ');
+            const usable = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !!(b.offsetWidth || b.offsetHeight || b.getClientRects().length);
+            const leaves = /\b(cancel|exit|close|back|discard|clear|reset|delete|remove|draft|previous|home)\b/i;
+            const candidates = buttons.map((b, i) => ({{ b, i, text: label(b) }})).filter(c => usable(c.b) && !leaves.test(c.text));
+            const submit =
+                candidates.find(c => /^submit$/i.test(c.text)) ||
+                candidates.find(c => /\bsubmit\b/i.test(c.text)) ||
+                candidates.find(c => (c.b.getAttribute('type') || '').toLowerCase() === 'submit') ||
+                candidates.find(c => /^(save|send|finish|complete)\b/i.test(c.text));
+            log(`Buttons on the form: ${{buttons.map((b, i) => `[${{i}}] ${{label(b) || '(no text)'}}`).join(', ')}}`);
+            window.__roamDiagChosen = submit ? submit.i : -1;
             if (window.__roamDiagMode) {{
                 // Diagnostic build: wait while the app records the page.
                 window.__roamDiagReady = true;
                 for (let w = 0; w < 80 && !window.__roamDiagGo; w++) await sleep(250);
             }}
-            if (buttons[2]) {{
-                log("Clicking Submit button");
+            if (submit) {{
+                log(`Clicking the Submit button: [${{submit.i}}] "${{submit.text}}"`);
                 window.__roamClicked = true;
 
                 // Focus the button first, as some SPAs require focus before clicking
-                buttons[2].focus();
-                buttons[2].click();
-                
+                submit.b.focus();
+                submit.b.click();
+
                 await sleep(2500);
             }} else {{
-                log("Error: Submit button not found");
+                log("Error: no Submit button found (nothing was clicked, so nothing was cancelled)");
             }}
 
             log("Automation completed");
